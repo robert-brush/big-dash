@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# BIG DASH - one command to install, run or remove.
+#
+#   ./big-dash install        set up in ~/Projects/big-dash (asks for sudo once, for apt)
+#   ./big-dash run            start the dashboard server (Ctrl+C stops it)
+#   ./big-dash run --demo     same, with simulated devices
+#   ./big-dash remove         undo everything install and service did
+#
+# Optional, to keep it running in the background and after reboots:
+#   ./big-dash service on | off | status
+set -euo pipefail
+
+INSTALL_DIR="$HOME/Projects/big-dash"
+SERVICE_NAME="big-dash"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+UNIT_FILE="$UNIT_DIR/$SERVICE_NAME.service"
+# Ubuntu packages needed. python3 is checked but never removed.
+PACKAGES=(python3 snmp iputils-ping)
+PKG_RECORD=".big-dash-installed-packages"
+LINGER_RECORD=".big-dash-linger"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+say() { printf 'big-dash: %s\n' "$*"; }
+die() { printf 'big-dash: %s\n' "$*" >&2; exit 1; }
+
+is_installed_pkg() {
+  dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"
+}
+
+cmd_install() {
+  [ "$(id -u)" -ne 0 ] || die "run this as your normal user, not root (sudo is used only for apt)"
+  command -v apt-get >/dev/null 2>&1 || die "this needs Ubuntu (or Debian): apt-get not found"
+
+  # 1. Put the files in ~/Projects/big-dash (skipped if already running from there).
+  if [ "$HERE" != "$INSTALL_DIR" ]; then
+    say "copying files to $INSTALL_DIR"
+    mkdir -p "$INSTALL_DIR"
+    (cd "$HERE" && tar --exclude=./config.ini --exclude="./$PKG_RECORD" --exclude="./$LINGER_RECORD" \
+        --exclude=__pycache__ -cf - .) | (cd "$INSTALL_DIR" && tar -xf -)
+  fi
+  cd "$INSTALL_DIR"
+
+  # 2. Install missing Ubuntu packages with apt (never snap). Remember which
+  #    ones we added so `remove` takes away only those.
+  local missing=() p
+  for p in "${PACKAGES[@]}"; do
+    is_installed_pkg "$p" || missing+=("$p")
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    say "installing Ubuntu packages: ${missing[*]} (sudo will ask for your password)"
+    sudo apt-get update
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+    for p in "${missing[@]}"; do
+      [ "$p" = "python3" ] || printf '%s\n' "$p" >> "$PKG_RECORD"
+    done
+  else
+    say "Ubuntu packages already present: ${PACKAGES[*]}"
+  fi
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' \
+    || die "Python 3.8 or newer is needed"
+
+  # 3. Create your private settings file from the example (only if missing).
+  if [ ! -f config.ini ]; then
+    (umask 077 && cp config.example.ini config.ini)
+    say "created $INSTALL_DIR/config.ini - edit it to add your devices"
+  else
+    say "kept your existing config.ini"
+  fi
+  chmod 600 config.ini
+  chmod +x big-dash
+
+  # 4. Quick self-check.
+  python3 -m bigdash --version >/dev/null || die "self-check failed"
+  say "installed. Next:"
+  say "  try it:   $INSTALL_DIR/big-dash run --demo"
+  say "  real use: edit $INSTALL_DIR/config.ini, then $INSTALL_DIR/big-dash run"
+}
+
+cmd_run() {
+  cd "$HERE"
+  local demo=0 a
+  for a in "$@"; do [ "$a" = "--demo" ] && demo=1; done
+  if [ $demo -eq 0 ] && [ ! -f config.ini ]; then
+    die "no config.ini yet. Run '$HERE/big-dash install' first, or try '$HERE/big-dash run --demo'"
+  fi
+  exec python3 -m bigdash --config "$HERE/config.ini" "$@"
+}
+
+service_on() {
+  [ -d "$INSTALL_DIR/bigdash" ] || die "install first: ./big-dash install"
+  [ -f "$INSTALL_DIR/config.ini" ] || die "no $INSTALL_DIR/config.ini"
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT_FILE" <<'EOF'
+[Unit]
+Description=BIG DASH wall dashboard server (read-only, local network)
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/big-dash
+ExecStart=/usr/bin/python3 -m bigdash --config %h/Projects/big-dash/config.ini
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable --now "$SERVICE_NAME"
+  # "Linger" lets a user service start at boot without anyone logging in.
+  if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || echo no)" != "yes" ]; then
+    if loginctl enable-linger "$USER" 2>/dev/null || sudo loginctl enable-linger "$USER"; then
+      touch "$INSTALL_DIR/$LINGER_RECORD"
+    fi
+  fi
+  say "service on: starts now and at every boot. Check with: $0 service status"
+}
+
+service_off() {
+  if [ -f "$UNIT_FILE" ]; then
+    systemctl --user disable --now "$SERVICE_NAME" 2>/dev/null || true
+    rm -f "$UNIT_FILE"
+    systemctl --user daemon-reload 2>/dev/null || true
+    say "service removed"
+  else
+    say "service was not set up"
+  fi
+  if [ -f "$INSTALL_DIR/$LINGER_RECORD" ]; then
+    loginctl disable-linger "$USER" 2>/dev/null || sudo loginctl disable-linger "$USER" || true
+    rm -f "$INSTALL_DIR/$LINGER_RECORD"
+  fi
+}
+
+cmd_service() {
+  case "${1:-status}" in
+    on) service_on ;;
+    off) service_off ;;
+    status) systemctl --user status "$SERVICE_NAME" --no-pager || true ;;
+    *) die "usage: big-dash service on|off|status" ;;
+  esac
+}
+
+cmd_remove() {
+  local yes=0
+  [ "${1:-}" = "--yes" ] && yes=1
+  # Refuse to delete anything that does not look like a BIG DASH install.
+  if [ -e "$INSTALL_DIR" ] && [ ! -f "$INSTALL_DIR/bigdash/__init__.py" ]; then
+    die "$INSTALL_DIR does not look like BIG DASH; not touching it"
+  fi
+  local pkgs=()
+  if [ -f "$INSTALL_DIR/$PKG_RECORD" ]; then
+    mapfile -t pkgs < <(sort -u "$INSTALL_DIR/$PKG_RECORD" | grep -vx python3 || true)
+  fi
+  say "this will:"
+  say "  - stop and remove the big-dash background service (if set up)"
+  say "  - delete $INSTALL_DIR, including config.ini (your device list and SNMP passwords)"
+  if [ ${#pkgs[@]} -gt 0 ]; then
+    say "  - remove Ubuntu packages that install added: ${pkgs[*]}"
+  else
+    say "  - leave Ubuntu packages alone (install did not add any)"
+  fi
+  if [ $yes -eq 0 ]; then
+    printf 'big-dash: continue? [y/N] '
+    local answer=""
+    read -r answer || true
+    case "$answer" in y|Y|yes|YES) ;; *) say "nothing changed"; exit 0 ;; esac
+  fi
+  service_off
+  if [ ${#pkgs[@]} -gt 0 ]; then
+    sudo apt-get remove -y "${pkgs[@]}" || say "could not remove packages; remove them by hand if you like"
+  fi
+  if [ -d "$INSTALL_DIR" ]; then
+    rm -rf -- "$INSTALL_DIR"
+    say "deleted $INSTALL_DIR"
+  fi
+  if [ "$HERE" != "$INSTALL_DIR" ]; then
+    say "the copy you ran this from ($HERE) was left alone"
+  fi
+  say "removed"
+}
+
+usage() {
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+main() {
+  local cmd="${1:-help}"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    install) cmd_install "$@" ;;
+    run) cmd_run "$@" ;;
+    remove|uninstall) cmd_remove "$@" ;;
+    service) cmd_service "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+# Everything is inside functions so bash has read the whole file before
+# `remove` deletes it.
+main "$@"
