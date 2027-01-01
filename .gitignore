@@ -1,0 +1,8 @@
+# Your real settings (device addresses, SNMP passwords). Never commit these.
+config.ini
+*.local.ini
+.big-dash-installed-packages
+.big-dash-linger
+
+__pycache__/
+*.pyc
